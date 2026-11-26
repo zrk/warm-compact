@@ -7,10 +7,14 @@ import { cachePercent, clockTime, instructions, questionLine, questionNote, sett
 // mod compacts it while the cache is still warm, so the summary reads the
 // conversation at the cache price and the next return starts small.
 
-const VERSION = '0.2.7-dogfood.2';
+const VERSION = '0.3.1';
 const ARMED = { plugin: 'warm-compact', key: 'armed' } as const;
 const DRAWN = { plugin: 'warm-compact', key: 'drawn' } as const;
 const REQUEST = { plugin: 'warm-compact', key: 'request' } as const;
+const SUGGESTED = { plugin: 'warm-compact', key: 'suggested' } as const;
+// Past urgeTokens the louder suggestion comes again every this many tokens of growth.
+const URGE_STEP = 100_000;
+const URGE_TOAST_MS = 15_000;
 const LOG_KEY = 'log';
 const LOG_LIMIT = 500;
 const BUSY_AGENTS = ['pending', 'running', 'waiting'];
@@ -100,6 +104,10 @@ let compacting: Compacting | undefined;
 let drawn = false;
 // Whether this module found the session's own mark in $.state at its start: a reload, not a first load.
 let reloaded = false;
+// Whether session.start has run in this module, and whether a client joined before
+// it did: the mark that join left is this module's own, not a sign of a reload.
+let started = false;
+let markBefore: Promise<boolean> | undefined;
 // A reload found a turn of the main loop under way: its end is due in this module.
 let awaitingEnd = false;
 // The quiet exits kept since the last armed timer: each is kept once.
@@ -131,8 +139,67 @@ function disarm() {
   armedSince = undefined;
 }
 
-function forget($: EngineInterface) {
-  return $.state.set(ARMED, null).catch(() => {});
+// $.state lives as long as the process; the store keeps the timer for a new one (an app restart, a reboot).
+// shortcut: a key of a session never resumed stays in the store, prune it if the store grows.
+const armedKey = (sessionId: string) => `armed:${sessionId}`;
+
+// Whether this module put a timer in the store: a turn without one does not write the store.
+let inStore = false;
+
+async function keepArmed($: EngineInterface, sessionId: string, lastRequestAt: number) {
+  await $.state.set(ARMED, { sessionId, lastRequestAt });
+  inStore = true;
+  // The store is a spare copy for a new process: a write that hangs does not hold the timer up.
+  let timeout: Timer | undefined;
+  try {
+    await Promise.race([
+      $.store.set(armedKey(sessionId), lastRequestAt).catch(() => {}),
+      new Promise<void>(resolve => { timeout = $.clock.after(SAVE_MS, () => resolve()); }),
+    ]);
+  } finally {
+    timeout?.cancel();
+  }
+}
+
+/** Clears the armed timer; `keepStore` leaves it in the store for the next process, `sessionId` names whose. */
+async function forget($: EngineInterface, opts: { keepStore?: boolean; sessionId?: string } = {}) {
+  await $.state.set(ARMED, null).catch(() => {});
+  if (opts.keepStore || !inStore) return;
+  try {
+    await $.store.delete(armedKey(opts.sessionId ?? (await $.session.id())));
+    inStore = false;
+  } catch {}
+}
+
+/**
+ * In a new process: a timer the last one left armed is armed again while the
+ * cache is warm, and past the cutoff kept in the log as a skip, not dropped unseen.
+ */
+async function pickUpFromStore($: EngineInterface) {
+  const sessionId = await $.session.id();
+  const since = await $.store.get(armedKey(sessionId));
+  if (typeof since !== 'number' || (await isOff($, sessionId))) return;
+  const now = await $.clock.now();
+  inStore = true;
+  if (now - since <= cfg.cutoffMs) {
+    await $.state.set(ARMED, { sessionId, lastRequestAt: since });
+    return;
+  }
+  // A failed delete throws before the log: a skip is not logged again at every start.
+  await $.store.delete(armedKey(sessionId));
+  inStore = false;
+  const idle = Math.round((now - since) / 60_000);
+  await record($, entry({ sessionId, idleMinutes: idle, manual: false }, now, 'skipped', 'late: the process ended before the timer fired'), say('skipLate', { idle }));
+}
+
+/** Whether $.state holds this session's drawn mark: left by a module before this one, a reload. */
+async function hasMark($: EngineInterface) {
+  try {
+    const { value } = await $.state.get(DRAWN);
+    return !!value && value.sessionId === (await $.session.id());
+  } catch {
+    return false;
+  }
 }
 
 /** Reads whether a surface draws the session now, and keeps the first yes in $.state. */
@@ -148,6 +215,11 @@ async function lookDrawn($: EngineInterface) {
 async function markDrawn($: EngineInterface) {
   if (drawn) return false;
   drawn = true;
+  // Before session.start: what the start would read is the mark as it was, not this one.
+  if (!started) {
+    markBefore ??= hasMark($);
+    await markBefore;
+  }
   // A failed write costs only a reload while hidden: the timer is armed all the same.
   try {
     await $.state.set(DRAWN, { sessionId: await $.session.id() });
@@ -537,8 +609,10 @@ async function watchCard($: EngineInterface, id: string, questions: unknown, sti
  */
 async function removeCards($: EngineInterface, w: Watch) {
   const token = generation;
-  // Every card answered, or a turn that ended or was overtaken: nothing to remove.
-  const up = () => watch === w && w.cards.size > 0 && working && currentTurn === w.turnId;
+  const due = w.removeAt;
+  // Every card answered, a turn that ended or was overtaken, or a later card that
+  // moved the time on (its own timer removes them then): nothing to remove now.
+  const up = () => watch === w && w.cards.size > 0 && working && currentTurn === w.turnId && w.removeAt === due;
   if (!up()) return;
   const sessionId = await $.session.id();
   if (sessionId !== w.sessionId || (await isOff($, sessionId))) return;
@@ -559,7 +633,8 @@ async function removeCards($: EngineInterface, w: Watch) {
   if ([...running.values()].includes(w.turnId)) return keep('another tool of the turn is still running');
   const questions = [...w.cards.values()].flat();
   // Kept for the note: the turn end arms the timer, already due, and `fire` compacts.
-  openQuestion = questionNote(cfg, questions);
+  // Cards with nothing to quote leave the note as it is.
+  openQuestion = questionNote(cfg, questions) || undefined;
   try {
     await $.turn.abort({ turnId: w.turnId });
   } catch (err) {
@@ -618,15 +693,26 @@ async function arm($: EngineInterface) {
     }
     lastRequestAt = since;
   }
-  schedule($, sessionId, since, now);
-  // Kept for a reload of the module, which drops its timers.
-  await $.state.set(ARMED, { sessionId, lastRequestAt: since });
+  // Kept for a reload of the module, which drops its timers. Written before the
+  // timer is set: a timer due at once could fire and finish first, and the late
+  // write would bring a spent timer back for the next load.
+  let failed: unknown;
+  try {
+    await keepArmed($, sessionId, since);
+  } catch (err) {
+    failed = err;
+  }
+  // The write took time: the timer counts from the time now.
+  const at = await $.clock.now();
   // Overtaken while writing: a turn.start may have cleared the state before this
   // write landed, or a newer arm written its own; leave what the newer one owns.
   if (token !== generation) {
     if (armedSince === undefined) await forget($);
-    else await $.state.set(ARMED, { sessionId, lastRequestAt: armedSince }).catch(() => {});
+    else await keepArmed($, sessionId, armedSince).catch(() => {});
+    return;
   }
+  schedule($, sessionId, since, at);
+  if (failed !== undefined) throw failed;
 }
 
 /**
@@ -700,19 +786,59 @@ async function rearm($: EngineInterface) {
     // Past the cutoff the cache is cold already: nothing to arm for.
     if (now - saved.at > cfg.cutoffMs) return;
     lastRequestAt = saved.at;
-    schedule($, sessionId, saved.at, now);
-    await $.state.set(ARMED, { sessionId, lastRequestAt: saved.at }).catch(() => {});
+    // Written before the timer is set, as arm does.
+    await keepArmed($, sessionId, saved.at).catch(() => {});
+    const at = await $.clock.now();
     // Overtaken while writing: leave what a newer timer owns, as arm does.
     if (token !== generation) {
       if (armedSince === undefined) await forget($);
-      else await $.state.set(ARMED, { sessionId, lastRequestAt: armedSince }).catch(() => {});
+      else await keepArmed($, sessionId, armedSince).catch(() => {});
+      return;
     }
+    schedule($, sessionId, saved.at, at);
     return;
   }
   if (await isOff($, sessionId)) return;
   if (token !== generation) return;
   lastRequestAt = value.lastRequestAt;
+  // The module that armed it kept it in the store too: the next forget clears it there.
+  inStore = true;
   schedule($, sessionId, value.lastRequestAt, now);
+}
+
+/** 0 under suggestTokens, 1 up to urgeTokens, then 2 and one more for every URGE_STEP past it. */
+export function suggestLevel(size: number, c: Pick<Config, 'suggestTokens' | 'urgeTokens'>) {
+  if (size < c.suggestTokens) return 0;
+  if (size < c.urgeTokens) return 1;
+  return 2 + Math.floor((size - c.urgeTokens) / URGE_STEP);
+}
+
+/**
+ * At the end of a turn of a drawn session: suggests compacting once the context
+ * passes suggestTokens, louder past urgeTokens and again every URGE_STEP. A
+ * context back under suggestTokens (a compaction) starts the count over; a
+ * smaller dip (old tool results cleared) does not, so the same level is not shown twice.
+ */
+async function suggest($: EngineInterface) {
+  if (!drawn) return;
+  const sessionId = await $.session.id();
+  if (await isOff($, sessionId)) return;
+  // The timer this turn end armed is due already, the cache still warm (a card removed
+  // at the idle time, a turn ended long after its last request), or has fired: the mod
+  // compacts now, no hint to. Past the cutoff the timer only skips: the hint stays.
+  const now = await $.clock.now();
+  const due = dueAt !== undefined && dueAt <= now && armedSince !== undefined && now - armedSince <= cfg.cutoffMs;
+  if ((compacting !== undefined && !compacting.overtaken) || due) return;
+  const size = (await $.session.usage()).context.tokens ?? 0;
+  const level = suggestLevel(size, cfg);
+  const { value } = await $.state.get(SUGGESTED);
+  const shown = value && value.sessionId === sessionId ? value.level : 0;
+  if (level === shown || (level > 0 && level < shown)) return;
+  await $.state.set(SUGGESTED, { sessionId, level });
+  if (level < shown) return;
+  const text = say(level === 1 ? 'suggest' : 'urge', { tokens: tokens(size) });
+  await $.ui.log(text);
+  if (level > 1) $.ui.toast(text, { timeoutMs: URGE_TOAST_MS });
 }
 
 async function statusText($: EngineInterface) {
@@ -793,14 +919,20 @@ export const register: Register = (on, options) => {
     direct = e.isInteractive && e.surface === 'terminal' ? undefined : false;
     // A reload forgets the module's variables: whether the session draws is read
     // again, or taken from the mark a drawn session left before it was hidden.
-    try {
-      const { value } = await $.state.get(DRAWN);
-      reloaded = !!value && value.sessionId === (await $.session.id());
-      if (reloaded) drawn = true;
-    } catch {}
+    // A client that joined before this start wrote a mark of its own: what counts
+    // is the mark it found, read before its write.
+    started = true;
+    reloaded = await (markBefore ?? hasMark($));
+    markBefore = undefined;
+    if (reloaded) drawn = true;
     try {
       await lookDrawn($);
     } catch {}
+    try {
+      if (!reloaded) await pickUpFromStore($);
+    } catch (err) {
+      await quiet($, `session.start: picking up the timer kept in the store failed: ${errorText(err)}`, { always: true });
+    }
     try {
       await $.command.register({ name: 'warm-compact', description: say('commandDescription'), argumentHint: 'status | now | off | on', immediate: true });
       await rearm($);
@@ -895,6 +1027,9 @@ export const register: Register = (on, options) => {
       throw err;
     }
     if (e.agentId !== undefined) return result;
+    // The end of a turn the next one overtook (noted at its start): the next turn
+    // runs on, and its own end arms.
+    if (currentTurn !== undefined && currentTurn !== e.turnId) return result;
     if (currentTurn === e.turnId) {
       turnWatch?.cancel();
       turnWatch = undefined;
@@ -913,6 +1048,8 @@ export const register: Register = (on, options) => {
     if (armed !== generation) return result;
     // Never let arming the timer break the turn.
     await arm($).catch(err => void quiet($, `arm or saving the timer failed: ${errorText(err)}`));
+    // A hint only: it does not hold up the turn, and a failure is not worth a log entry.
+    void suggest($).catch(() => {});
     return result;
   });
 
@@ -923,8 +1060,11 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined || next.origin.plugin !== 'engine') return next(e);
     const id = e.tool_use_id;
     const card = e.tool === 'AskUserQuestion';
+    // Running until watched: a removal under way while the card's watch reads leaves
+    // the turn alone, and this card's own watch removes both later.
+    running.set(id, currentTurn);
     const w = card ? await watchCard($, id, e.questions).catch(() => undefined) : undefined;
-    if (!w) running.set(id, currentTurn);
+    if (w) running.delete(id);
     if (card && !w) unwatched.set(id, e.questions);
     try {
       return await next(e);
@@ -984,8 +1124,10 @@ export const register: Register = (on, options) => {
     lastRequestTokens = undefined;
     await forgetRequest($);
     quietKept.clear();
-    await forget($);
+    // An exit, a quit app or a reboot keeps the timer for the next process; /clear and logout end it.
+    await forget($, { keepStore: e.reason !== 'clear' && e.reason !== 'logout', sessionId: e.sessionId });
     await $.state.set(DRAWN, null).catch(() => {});
+    await $.state.set(SUGGESTED, null).catch(() => {});
     return next(e);
   });
 };

@@ -66,6 +66,17 @@ the mod on their own; in a session that is already open, send
   that lands as a turn ends (the desktop app reloads every session when any
   plugin is installed, and holds the reload until the turn ends) still arms
   from it.
+- **A growing context.** At the end of a turn the mod suggests compacting
+  once the context passes `suggestTokens` (one line in the session), and more
+  loudly past `urgeTokens` (a line and a toast), again every 100k tokens of
+  growth. It only suggests: when to compact is yours. A compaction starts the
+  count over; an app restart may show the current level once more. A turn
+  that ends past `idleMinutes` but before `cutoffMinutes` (a removed question
+  card, say) gets no hint: the mod compacts it at once.
+- **Restart.** The armed timer is kept in the plugin store too, so a new
+  process (the app restarted, the computer rebooted) arms it again while the
+  cache is warm; later than the cutoff it logs a skip
+  (`late: the process ended before the timer fired`) instead of nothing.
 - **Two ways to compact.** In the desktop app (an SDK session) the direct call
   is refused, so the mod runs `/compact` as a queued command. In a terminal it
   calls the compaction directly.
@@ -140,6 +151,8 @@ Set them with `/plugin configure warm-compact@warm-compact`, or in
 | `idleMinutes` | 52 | Minutes after the last model request before compaction; keep it a few minutes under the one-hour cache |
 | `cutoffMinutes` | 57 | A timer that fires later than this after the last request skips, because the cache is cold already |
 | `minTokens` | 200000 | Context size below which a cold re-read is cheap and the session is left as it is |
+| `suggestTokens` | 400000 | Context size from which a finished turn suggests compacting, once |
+| `urgeTokens` | 600000 | Context size from which the suggestion is louder and comes again every 100k tokens |
 | `language` | `en` | `en` or `ru`: the mod's messages and its instructions to the summary |
 | `noteHint` | empty | Extra text added to the summary instructions, for example what else to keep |
 
@@ -190,16 +203,17 @@ both may run. If you want only this mod, set `"idleCompaction": false`.
   for the time left, the watch on an open card. Opened after `idleMinutes`
   but before `cutoffMinutes`, it is compacted at once. A hidden session
   keeps the mark through a plugin reload, but not through a restart of the
-  app or a new conversation in it; it is compacted again once you open it.
+  app or a new conversation in it: a timer armed before the restart still
+  fires, but later turns arm nothing until you open the session again.
   A plugin reload forgets the last request of a session never shown: opened
   after the reload, it is compacted only after its next turn.
 - Only a question card of the main loop is removed, not one a subagent asks.
   A plugin reload while a card is open drops its watch: that card waits for
-  your answer, as it did before 0.2.7.
+  your answer, as it did before 0.3.1.
 
 ## Development
 
-Tested on Claude Code 2.1.308, 2.1.309 and 2.1.312.
+Tested on Claude Code 2.1.308 through 2.1.325.
 
 ```
 claude plugin validate --strict .

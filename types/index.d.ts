@@ -9,6 +9,7 @@ declare module 'claude-code' {
       armed: WarmCompactArmed | null;
       drawn: WarmCompactDrawn | null;
       request: WarmCompactRequest | null;
+      suggested: WarmCompactSuggested | null;
     };
   }
 }
@@ -19,6 +20,12 @@ export type WarmCompactRequest = {
   at: number;
   // Whether the turn of that request has ended: a reload arms from it only then.
   ended: boolean;
+};
+
+// The loudest suggestion to compact shown in the session, so a reload does not show it again.
+export type WarmCompactSuggested = {
+  sessionId: string;
+  level: number;
 };
 
 export type WarmCompactDrawn = {

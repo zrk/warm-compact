@@ -1,6 +1,6 @@
 import type { AgentInfo, On, SessionRateLimit, ToolCallResult } from 'claude-code';
 import { expect, mock, test, type Engine, type MockClock, type Plugin } from 'claude-code/testing';
-import { isHeadlessRefusal } from '../hooks/register.ts';
+import { isHeadlessRefusal, suggestLevel } from '../hooks/register.ts';
 import { clockTime, questionLine, questionNote, settings } from '../hooks/text.ts';
 
 const MIN = 60_000;
@@ -27,20 +27,28 @@ type World = {
   state?: Record<string, unknown>;
   // What the main loop's request read, as the API reports it; no usage when unset.
   stepTokens?: number;
+  // The plugin store as a new process finds it: what the last process of the session kept.
+  store?: Record<string, unknown>;
   failAbort?: boolean;
   // Run as the engine ends the turn: a /clear at that moment, say.
   onAbort?: () => void;
   sessionId?: string;
   // The next read of each is held up this long: the computer slept, or something
   // happened meanwhile; what is read after it comes that much later.
-  lag?: { 'session.id'?: number; 'agent.list'?: number; 'session.usage'?: number; 'state.set'?: number };
+  lag?: { 'session.id'?: number; 'agent.list'?: number; 'session.usage'?: number; 'state.set'?: number; 'store.set'?: number };
+  // With it, the held write is the next one that sets this key to a value, not the next write of all.
+  lagKey?: string;
 };
 
 function fixture(on: On, initial: Partial<World> = {}) {
   const clock = mock.clock(on, { now: NOW });
-  const store = new Map<string, unknown>();
+  const store = new Map<string, unknown>(Object.entries(initial.store ?? {}));
   on('store.get', ($, e) => ({ value: store.get(e.key) }));
-  on('store.set', ($, e) => { store.set(e.key, JSON.parse(JSON.stringify(e.value))); return { value: undefined }; });
+  on('store.set', ($, e) => {
+    const write = () => { store.set(e.key, JSON.parse(JSON.stringify(e.value))); return { value: undefined }; };
+    // A write held up by `lag` lands that much later; any other at once.
+    return (world.lag?.['store.set'] ? held('store.set').then(write) : write()) as never;
+  });
   on('store.delete', ($, e) => { store.delete(e.key); return { value: undefined }; });
   // The kit keeps $.state; the test seeds what a reload would find there, until
   // the mod writes that key itself, and sees every write the mod makes.
@@ -54,7 +62,8 @@ function fixture(on: On, initial: Partial<World> = {}) {
       return next(e);
     };
     // A write held up by `lag` lands that much later; any other at once.
-    return (world.lag?.['state.set'] ? held('state.set').then(write) : write()) as never;
+    const hold = world.lag?.['state.set'] && (world.lagKey === undefined || (world.lagKey === e.key && e.value !== null));
+    return (hold ? held('state.set').then(write) : write()) as never;
   });
   const world: World = { tokens: 300_000, agents: [], surfaces: ['desktop'], rateLimits: [], ...initial };
   const aborts: string[] = [];
@@ -72,7 +81,7 @@ function fixture(on: On, initial: Partial<World> = {}) {
     }
     return { value: undefined };
   });
-  const held = async (op: 'session.id' | 'agent.list' | 'session.usage' | 'state.set') => {
+  const held = async (op: 'session.id' | 'agent.list' | 'session.usage' | 'state.set' | 'store.set') => {
     const ms = world.lag?.[op];
     if (!ms) return;
     world.lag = { ...world.lag, [op]: undefined };
@@ -105,6 +114,8 @@ function fixture(on: On, initial: Partial<World> = {}) {
   on('session.surfaces', () => ({ value: world.surfaces as never }));
   on('command.register', () => ({ value: { command: 'warm-compact' } }));
   on('ui.log', ($, e) => { logs.push(e.text); return { value: undefined }; });
+  const toasts: string[] = [];
+  on('ui.toast', ($, e) => { toasts.push(e.text); return { value: undefined } as never; });
   on('session.start', ($, e) => ({ cwd: e.cwd }));
   on('session.end', ($, e) => ({ sessionId: e.sessionId }));
   on('session.attach', ($, e) => ({ clientId: e.clientId }));
@@ -136,7 +147,7 @@ function fixture(on: On, initial: Partial<World> = {}) {
     }
     return { text: '' };
   });
-  return { clock, world, logs, commands, direct, store, files, state, aborts, open, compactions };
+  return { clock, world, logs, commands, direct, store, files, state, toasts, aborts, open, compactions };
 }
 
 const SUMMARY = [{ role: 'user', text: 'summary', toolUses: [] }, { role: 'assistant', text: 'kept', toolUses: [] }] as never;
@@ -563,6 +574,79 @@ test('a reload arms again for the time left', async ($, on) => {
   await compactTurn($, f);
 });
 
+test('an armed timer is kept in the store, and the next turn clears it', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  expect(f.store.get('armed:test-session')).toBe(NOW);
+  await $.turn.start({ turnId: 'next', text: '' });
+  expect(f.store.has('armed:test-session')).toBe(false);
+});
+
+test('an exit keeps the armed timer in the store for the next process, /clear drops it', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await $.session.end({ reason: 'other', sessionId: 'test-session', resume: { sessionId: 'test-session' } } as never);
+  expect(f.store.get('armed:test-session')).toBe(NOW);
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await $.session.end({ reason: 'clear', sessionId: 'test-session', resume: { sessionId: 'test-session' } } as never);
+  expect(f.store.has('armed:test-session')).toBe(false);
+});
+
+// The session of 05.11.2026: the computer rebooted ten minutes before the timer,
+// the session was resumed nine hours later in a new process with an empty $.state.
+test('a new process past the cutoff logs the timer the last one left armed', async ($, on) => {
+  const f = fixture(on, { store: { 'armed:test-session': NOW - 9 * HOUR } });
+  await $.session.start(DESKTOP);
+  expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['skipped', 'late: the process ended before the timer fired']]);
+  expect(f.store.has('armed:test-session')).toBe(false);
+  await f.clock.advance(2 * HOUR);
+  expect(f.commands).toEqual([]);
+});
+
+test('a new process within the cutoff arms the timer the last one left', async ($, on) => {
+  const f = fixture(on, { store: { 'armed:test-session': NOW - 30 * MIN } });
+  await $.session.start(DESKTOP);
+  await f.clock.advance(22 * MIN - 1);
+  expect(f.commands.length).toBe(0);
+  await f.clock.advance(1);
+  expect(f.commands.length).toBe(1);
+  await compactTurn($, f);
+  expect(f.store.has('armed:test-session')).toBe(false);
+});
+
+test('a client joining a new process before its start: the timer the last one left is still picked up', async ($, on) => {
+  const f = fixture(on, { store: { 'armed:test-session': NOW - 30 * MIN } });
+  await $.session.attach(JOIN);
+  await $.session.start(DESKTOP);
+  await f.clock.advance(22 * MIN);
+  expect(f.commands.length).toBe(1);
+  expect(stored(f)).toEqual([]);
+});
+
+test('a client joining a reloaded module before its start: the reload still arms from the request kept', async ($, on) => {
+  const f = fixture(on, { state: { drawn: { sessionId: 'test-session' }, request: { sessionId: 'test-session', at: NOW - 10 * MIN, ended: true } } });
+  await $.session.attach(JOIN);
+  await $.session.start(DESKTOP);
+  await f.clock.advance(42 * MIN - 1);
+  expect(f.commands).toEqual([]);
+  await f.clock.advance(1);
+  expect(f.commands.length).toBe(1);
+});
+
+test('a timer picked up from the state by a reload is cleared from the store by the next turn', async ($, on) => {
+  const f = fixture(on, {
+    state: { drawn: { sessionId: 'test-session' }, armed: { sessionId: 'test-session', lastRequestAt: NOW - 10 * MIN } },
+    store: { 'armed:test-session': NOW - 10 * MIN },
+  });
+  await $.session.start(DESKTOP);
+  await requestInTurn($);
+  await f.clock.settle();
+  expect(f.store.has('armed:test-session')).toBe(false);
+});
+
 test('a drawn session leaves its mark in the state, and session end clears it', async ($, on) => {
   const f = fixture(on);
   await $.session.start(DESKTOP);
@@ -951,6 +1035,41 @@ test('a turn that starts while the joining client is read is armed by its own en
   await compactTurn($, f);
 });
 
+test('a store write that hangs does not hold the timer up', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  await $.turn.start({ turnId: 'hang', text: 'hello' });
+  for await (const _ of $.turn.step({ turnId: 'hang', index: 0, model: 'test', messageCount: 1 })) { /* drain */ }
+  f.world.lag = { 'store.set': 2 * HOUR };
+  void $.turn.complete({ turnId: 'hang', answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' });
+  // The timer counts from the request, not from the end of the write it gave up on.
+  await f.clock.advance(52 * MIN - 1);
+  expect(f.commands).toEqual([]);
+  await f.clock.advance(1);
+  expect(f.commands.length).toBe(1);
+});
+
+test('a timer due at once is kept before it is set: a slow write cannot land after its compaction', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  await $.turn.start({ turnId: 'slow', text: 'hello' });
+  for await (const _ of $.turn.step({ turnId: 'slow', index: 0, model: 'test', messageCount: 1 })) { /* drain */ }
+  await f.clock.advance(53 * MIN);
+  f.world.lag = { 'state.set': MIN };
+  f.world.lagKey = 'armed';
+  const ending = $.turn.complete({ turnId: 'slow', answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' });
+  await f.clock.settle();
+  // The timer waits for its write: none fires while the write is under way.
+  expect(f.commands).toEqual([]);
+  await f.clock.advance(MIN);
+  await ending;
+  await f.clock.settle();
+  expect(f.commands.length).toBe(1);
+  await compactTurn($, f);
+  expect(f.store.has('armed:test-session')).toBe(false);
+  expect(f.state.get('armed')).toBeNull();
+});
+
 // A plugin around the clock: with a count in `hold-reads`, that many reads of the time
 // wait on one shared minute of the test's clock, so the hooks parked in them resume in
 // one batch, as two reads of the time settling in one tick of the engine would.
@@ -1107,7 +1226,7 @@ test('the desktop text command is answered locally', async ($, on) => {
   on('prompt.submit', ($, e) => ({ text: e.text }));
   await $.session.start(DESKTOP);
   const reply = await $.prompt.submit({ text: '/warm-compact status', origin: { kind: 'composer' } } as never);
-  expect((reply as { drop?: string }).drop).toContain('warm-compact 0.2.7-dogfood.2');
+  expect((reply as { drop?: string }).drop).toContain('warm-compact 0.3.1');
 });
 
 test('a turn of the person before the queued /compact skips it and arms again', async ($, on) => {
@@ -1284,6 +1403,77 @@ test('Windows: USERPROFILE with a trailing backslash', async ($, on) => {
   expect([...f.files.keys()][0]?.includes('C:\\Users\\u/.claude/plugins/data/warm-compact/summaries/')).toBe(true);
 });
 
+test('suggest levels: 400k suggests, 600k urges, then every 100k again', () => {
+  const c = settings();
+  expect([399_999, 400_000, 599_999, 600_000, 699_999, 700_000, 876_000].map(n => suggestLevel(n, c))).toEqual([0, 1, 1, 2, 2, 3, 4]);
+});
+
+test('a growing context is suggested to compact once per level, louder past 600k', async ($, on) => {
+  const f = fixture(on, { tokens: 450_000 });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await turn($, f.clock);
+  expect(f.logs.filter(l => l.includes('/compact'))).toEqual(['warm-compact: the context is 450k tokens, and every request reads all of it again. At a pause in the work, consider /compact.']);
+  expect(f.toasts).toEqual([]);
+  f.world.tokens = 650_000;
+  await turn($, f.clock);
+  await turn($, f.clock);
+  f.world.tokens = 720_000;
+  await turn($, f.clock);
+  expect(f.toasts.length).toBe(2);
+  expect(f.toasts[1]).toContain('720k');
+  expect(f.logs.filter(l => l.includes('/compact')).length).toBe(3);
+});
+
+test('after a compaction the suggestion starts over', async ($, on) => {
+  const f = fixture(on, { tokens: 450_000 });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  expect(f.logs.filter(l => l.includes('/compact')).length).toBe(1);
+  f.world.tokens = 100_000;
+  await turn($, f.clock);
+  f.world.tokens = 450_000;
+  await turn($, f.clock);
+  expect(f.logs.filter(l => l.includes('/compact')).length).toBe(2);
+});
+
+test('a headless run gets no suggestion', async ($, on) => {
+  const f = fixture(on, { tokens: 650_000, surfaces: [] });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  expect(f.toasts).toEqual([]);
+  expect(f.logs.filter(l => l.includes('/compact'))).toEqual([]);
+});
+
+test('an off session gets no suggestion', async ($, on) => {
+  const f = fixture(on, { tokens: 650_000 });
+  await $.session.start(DESKTOP);
+  await command($, 'off');
+  await turn($, f.clock);
+  expect(f.toasts).toEqual([]);
+  expect(f.logs.filter(l => l.includes('/compact'))).toEqual([]);
+});
+
+test('a dip under a level without a compaction does not show it again', async ($, on) => {
+  const f = fixture(on, { tokens: 605_000 });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  f.world.tokens = 598_000;
+  await turn($, f.clock);
+  f.world.tokens = 610_000;
+  await turn($, f.clock);
+  expect(f.toasts.length).toBe(1);
+});
+
+test('a suggestion level kept in the state is not shown again by a reloaded module', async ($, on) => {
+  const f = fixture(on, { tokens: 450_000, state: { drawn: { sessionId: 'test-session' }, suggested: { sessionId: 'test-session', level: 1 } } });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  expect(f.logs.filter(l => l.includes('/compact'))).toEqual([]);
+});
+
 test('desktop: an unanswered card is removed at the idle time, and the compaction gets its question whole', async ($, on) => {
   const f = fixture(on);
   await $.session.start(DESKTOP);
@@ -1309,6 +1499,113 @@ test('desktop: an unanswered card is removed at the idle time, and the compactio
   expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['compacted', 'idle']]);
   await f.clock.advance(2 * HOUR);
   expect(f.aborts.length).toBe(1);
+});
+
+test('a turn ended by removing its card gets no hint to compact: the mod compacts it at once', async ($, on) => {
+  const f = fixture(on, { tokens: 450_000 });
+  await $.session.start(DESKTOP);
+  const { turnId } = await askInTurn($, f);
+  await f.clock.advance(52 * MIN);
+  expect(f.aborts).toEqual([turnId]);
+  await ended($, turnId, 'aborted');
+  await f.clock.settle();
+  expect(f.commands.length).toBe(1);
+  expect(f.logs.filter(l => l.includes('consider /compact'))).toEqual([]);
+  // The next turn of a context still past suggestTokens gets the hint as usual.
+  await turn($, f.clock);
+  await f.clock.settle();
+  expect(f.logs.filter(l => l.includes('consider /compact')).length).toBe(1);
+});
+
+test('a turn that ends past the idle time gets no hint to compact either: the mod compacts it at once', async ($, on) => {
+  const f = fixture(on, { tokens: 450_000 });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock, { endAt: 53 * MIN });
+  await f.clock.settle();
+  expect(f.commands.length).toBe(1);
+  expect(f.logs.filter(l => l.includes('consider /compact'))).toEqual([]);
+});
+
+test('a card with nothing to quote leaves the note without an open question', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  const turnId = await requestInTurn($);
+  void $.tool.call({ tool: 'AskUserQuestion', questions: 'not a list' } as never);
+  await f.clock.settle();
+  await f.clock.advance(52 * MIN);
+  expect(f.aborts).toEqual([turnId]);
+  await ended($, turnId, 'aborted');
+  await f.clock.settle();
+  await compactTurn($, f);
+  expect(f.compactions.length).toBe(1);
+  expect(f.compactions[0]).not.toContain('open question');
+});
+
+test('a turn past the idle time with no timer to fire still gets the hint', { options: { minTokens: 800_000 } }, async ($, on) => {
+  const f = fixture(on, { tokens: 650_000 });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock, { endAt: 53 * MIN });
+  await f.clock.settle();
+  expect(f.commands).toEqual([]);
+  expect(f.logs.filter(l => l.includes('/compact')).length).toBe(1);
+});
+
+test('the late end of a turn the next one overtook leaves that one running: its card is still removed', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  await $.turn.start({ turnId: 'a', text: 'hello' });
+  for await (const _ of $.turn.step({ turnId: 'a', index: 0, model: 'test', messageCount: 1 })) { /* drain */ }
+  await $.turn.start({ turnId: 'b', text: '' });
+  for await (const _ of $.turn.step({ turnId: 'b', index: 0, model: 'test', messageCount: 1 })) { /* drain */ }
+  const call = ask($);
+  await f.clock.settle();
+  await $.turn.complete({ turnId: 'a', answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' });
+  await f.clock.advance(52 * MIN);
+  expect(f.aborts).toEqual(['b']);
+  expect(await call).toEqual(ABORTED);
+});
+
+test('a removal under way gives way to a later card that moved the time on', { options: { idleMinutes: 30 } }, async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  const { turnId } = await askInTurn($, f);
+  // The removal waits on the agents' list; a second card goes up meanwhile and gets its 5 minutes.
+  f.world.lag = { 'agent.list': MIN };
+  await f.clock.advance(30 * MIN);
+  void ask($, [SHIP]);
+  await f.clock.settle();
+  await f.clock.advance(MIN);
+  expect(f.aborts).toEqual([]);
+  await f.clock.advance(4 * MIN);
+  expect(f.aborts).toEqual([turnId]);
+});
+
+test('a turn that ends past the cutoff still gets the hint: the timer only skips it', async ($, on) => {
+  const f = fixture(on, { tokens: 450_000 });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock, { endAt: 58 * MIN });
+  await f.clock.settle();
+  expect(f.commands).toEqual([]);
+  expect(f.logs.filter(l => l.includes('consider /compact')).length).toBe(1);
+});
+
+test('a card going up while a removal reads is not removed unseen: its own watch removes both', { options: { idleMinutes: 30 } }, async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  const { turnId } = await askInTurn($, f);
+  // The removal waits on the agents' list; a second card goes up, and its watch waits on the usage.
+  f.world.lag = { 'agent.list': MIN };
+  await f.clock.advance(30 * MIN);
+  f.world.lag = { 'session.usage': 2 * MIN };
+  void ask($, [SHIP]);
+  await f.clock.settle();
+  await f.clock.advance(MIN);
+  expect(f.aborts).toEqual([]);
+  await f.clock.advance(MIN);
+  await f.clock.advance(5 * MIN);
+  expect(f.aborts).toEqual([turnId]);
+  expect(f.logs.at(-1)).toContain(SHIP_QUOTED);
+  expect(f.logs.at(-1)).toContain(QUOTED);
 });
 
 test('a card answered in time is not removed, and the turn end arms as usual', async ($, on) => {
@@ -1687,9 +1984,11 @@ test('the session line: each question with its option labels, on one line, a lon
 
 test('the note: each question whole, with its header, every option described, one or several answers, a long one cut', () => {
   expect(questionNote(settings({}), [QUESTION, RUNNER])).toBe(`${FULL} ${RUNNER_FULL}`);
+  expect(questionNote(settings({}), [{}, { question: '  ' }, 'text'])).toBe('');
+  expect(questionLine([{}, { question: '' }])).toBe('');
   expect(questionNote(settings({ language: 'ru' }), [RUNNER])).toBe('Runner: "Which test runner?" (можно несколько ответов), варианты: "vitest" — Fast; "jest" — Known.');
-  const long = questionNote(settings({}), [{ ...QUESTION, question: 'y'.repeat(5000) }]);
-  expect(long.length).toBe(4000);
+  const long = questionNote(settings({}), [{ ...QUESTION, question: 'y'.repeat(12_000) }]);
+  expect(long.length).toBe(10_000);
   expect(long.endsWith('yy…')).toBe(true);
 });
 

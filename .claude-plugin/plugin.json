@@ -1,6 +1,6 @@
 {
   "name": "warm-compact",
-  "version": "0.2.7-dogfood.2",
+  "version": "0.3.1",
   "description": "Compact a large idle session while its one-hour prompt cache is still warm",
   "author": { "name": "Ivan Balashov" },
   "license": "MIT",
@@ -24,6 +24,18 @@
       "title": "Minimum context",
       "description": "Context size in tokens below which a cold re-read is cheap and the session is left as it is",
       "default": 200000
+    },
+    "suggestTokens": {
+      "type": "number",
+      "title": "Suggest at",
+      "description": "Context size in tokens from which a finished turn suggests compacting, once",
+      "default": 400000
+    },
+    "urgeTokens": {
+      "type": "number",
+      "title": "Urge at",
+      "description": "Context size in tokens from which the suggestion is louder (a toast too) and comes again every 100k tokens",
+      "default": 600000
     },
     "language": {
       "type": "string",

@@ -8,11 +8,16 @@ export type Config = {
   cutoffMs: number;
   minTokens: number;
   hint: string;
+  // From these context sizes a finished turn suggests compacting, the second time louder.
+  suggestTokens: number;
+  urgeTokens: number;
 };
 
 const DEFAULT_IDLE = 52;
 const DEFAULT_CUTOFF = 57;
 const DEFAULT_MIN_TOKENS = 200_000;
+const DEFAULT_SUGGEST_TOKENS = 400_000;
+const DEFAULT_URGE_TOKENS = 600_000;
 const MAX_IDLE = 58;
 const MAX_CUTOFF = 59;
 
@@ -34,6 +39,8 @@ export function settings(options: PluginOptions = {}): Config {
     cutoffMs: cutoff * 60_000,
     minTokens: number(options.minTokens) ?? DEFAULT_MIN_TOKENS,
     hint: String(options.noteHint ?? '').trim(),
+    suggestTokens: number(options.suggestTokens) ?? DEFAULT_SUGGEST_TOKENS,
+    urgeTokens: number(options.urgeTokens) ?? DEFAULT_URGE_TOKENS,
   };
 }
 
@@ -66,6 +73,8 @@ const MESSAGES = {
     skipLimited: 'warm-compact: not compacted, the {kind} usage limit is used up and has not reset yet.',
     vetoed: 'warm-compact: compaction skipped: {reason}.',
     failed: 'warm-compact: compaction failed: {reason}.',
+    suggest: 'warm-compact: the context is {tokens} tokens, and every request reads all of it again. At a pause in the work, consider /compact.',
+    urge: 'warm-compact: the context is {tokens} tokens: each request costs a lot and details get lost. Compact at the next convenient point: /compact or /warm-compact now.',
     outcomeCompacted: 'compacted',
     outcomeSkipped: 'skipped',
     outcomeFailed: 'failed',
@@ -108,6 +117,8 @@ const MESSAGES = {
     skipLimited: 'warm-compact: не сжато, лимит {kind} исчерпан и ещё не сброшен.',
     vetoed: 'warm-compact: сжатие пропущено: {reason}.',
     failed: 'warm-compact: сжатие не удалось: {reason}.',
+    suggest: 'warm-compact: контекст {tokens} токенов, и каждый запрос перечитывает его целиком. На паузе в работе стоит подумать о /compact.',
+    urge: 'warm-compact: контекст {tokens} токенов: каждый запрос дорог, детали теряются. Сожмите в ближайшем удобном месте: /compact или /warm-compact now.',
     outcomeCompacted: 'сжато',
     outcomeSkipped: 'пропущено',
     outcomeFailed: 'не удалось',
@@ -156,7 +167,8 @@ export function instructions(cfg: Config, time: string, idleMinutes: number, man
 
 // The questions go into a line in the session, short, and into the note in full: a long text is cut.
 const LINE_MAX = 1500;
-const NOTE_MAX = 4000;
+// Four questions of four options each, described at length, stay well under it.
+const NOTE_MAX = 10_000;
 
 type Asked = { question?: unknown; header?: unknown; multiSelect?: unknown; options?: unknown };
 type Option = { label?: unknown; description?: unknown };
@@ -165,8 +177,9 @@ function oneLine(s: unknown): string {
   return typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : '';
 }
 
+// A question with no text has nothing to quote: left out.
 function asked(questions: readonly unknown[]): Asked[] {
-  return questions.filter((q): q is Asked => typeof q === 'object' && q !== null);
+  return questions.filter((q): q is Asked => typeof q === 'object' && q !== null && oneLine((q as Asked).question) !== '');
 }
 
 function options(q: Asked): Option[] {
