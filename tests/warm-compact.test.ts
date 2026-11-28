@@ -309,6 +309,33 @@ test('a headless run is left alone, its large context noted once', async ($, on)
   expect(f.logs).toEqual([]);
 });
 
+test('a Remote Control session lists no surface and is compacted all the same', async ($, on) => {
+  const f = fixture(on, { surfaces: [], env: { CLAUDE_CODE_ENVIRONMENT_KIND: 'bridge' } });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await f.clock.advance(52 * MIN - 1);
+  expect(f.commands).toEqual([]);
+  await f.clock.advance(1);
+  expect(f.commands.length).toBe(1);
+  await compactTurn($, f);
+  expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['compacted', 'idle']]);
+});
+
+test('a Remote Control session leaves its mark at the start, before any turn', async ($, on) => {
+  const f = fixture(on, { surfaces: [], env: { CLAUDE_CODE_ENVIRONMENT_KIND: 'bridge' } });
+  await $.session.start(DESKTOP);
+  expect(f.state.get('drawn')).toEqual({ sessionId: 'test-session' });
+});
+
+test('another environment kind leaves a headless run alone', async ($, on) => {
+  const f = fixture(on, { surfaces: [], env: { CLAUDE_CODE_ENVIRONMENT_KIND: 'anthropic_cloud' } });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await f.clock.advance(120 * MIN);
+  expect(f.commands).toEqual([]);
+  expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['noted', 'arm: no surface has drawn the session']]);
+});
+
 test('a headless run with a small context is not noted', async ($, on) => {
   const f = fixture(on, { surfaces: [], tokens: 150_000 });
   await $.session.start(DESKTOP);
@@ -1226,7 +1253,7 @@ test('the desktop text command is answered locally', async ($, on) => {
   on('prompt.submit', ($, e) => ({ text: e.text }));
   await $.session.start(DESKTOP);
   const reply = await $.prompt.submit({ text: '/warm-compact status', origin: { kind: 'composer' } } as never);
-  expect((reply as { drop?: string }).drop).toContain('warm-compact 0.3.1');
+  expect((reply as { drop?: string }).drop).toContain('warm-compact 0.3.2');
 });
 
 test('a turn of the person before the queued /compact skips it and arms again', async ($, on) => {

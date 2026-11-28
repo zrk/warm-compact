@@ -7,7 +7,7 @@ import { cachePercent, clockTime, instructions, questionLine, questionNote, sett
 // mod compacts it while the cache is still warm, so the summary reads the
 // conversation at the cache price and the next return starts small.
 
-const VERSION = '0.3.1';
+const VERSION = '0.3.2';
 const ARMED = { plugin: 'warm-compact', key: 'armed' } as const;
 const DRAWN = { plugin: 'warm-compact', key: 'drawn' } as const;
 const REQUEST = { plugin: 'warm-compact', key: 'request' } as const;
@@ -202,10 +202,20 @@ async function hasMark($: EngineInterface) {
   }
 }
 
-/** Reads whether a surface draws the session now, and keeps the first yes in $.state. */
+/**
+ * Reads whether a surface draws the session now, and keeps the first yes in $.state.
+ * A Remote Control session counts as drawn: its client lists no surface, yet a person
+ * drives it from the app or the phone, and comes back to it as to any other.
+ */
 async function lookDrawn($: EngineInterface) {
-  if ((await $.session.surfaces()).length === 0 || drawn) return;
+  if (drawn) return;
+  if ((await $.session.surfaces()).length === 0 && !(await isBridge($))) return;
   await markDrawn($);
+}
+
+/** Whether the session runs under the Remote Control server (`claude remote-control`). */
+async function isBridge($: EngineInterface) {
+  return (await $.env.get('CLAUDE_CODE_ENVIRONMENT_KIND').catch(() => undefined)) === 'bridge';
 }
 
 /**
@@ -662,7 +672,7 @@ async function arm($: EngineInterface) {
   const token = generation;
   let since = lastRequestAt;
   const read = lastRequestTokens;
-  // Headless runs (-p, an SDK script, a bot) draw nowhere: leave them alone. A
+  // Headless runs (-p, an SDK script, a bot) draw nowhere: leave them alone; a Remote Control one is drawn. A
   // session that drew is armed while hidden too: the desktop app lists no surface
   // for a session moved off the screen, and that is where the user leaves it idle.
   await lookDrawn($);

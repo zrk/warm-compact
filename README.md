@@ -30,8 +30,10 @@ lives five minutes (some API key, Bedrock or Vertex setups), the summary would
 read a cold context and cost more than doing nothing: do not install it there.
 
 It works in sessions that are drawn somewhere: the Code tab of the Claude
-desktop app, an interactive terminal session, or a connected client. Headless
-runs (`claude -p`, SDK scripts, bots without a surface) are never touched.
+desktop app, an interactive terminal session, a connected client, or a session
+run by the Remote Control server (`claude remote-control`), which lists no
+surface but is driven from the app or the phone. Headless runs (`claude -p`,
+SDK scripts, bots without a surface) are never touched.
 
 ## Install
 
@@ -197,8 +199,9 @@ both may run. If you want only this mod, set `"idleCompaction": false`.
 - The mod can only shorten the context, it does not make the summary
   perfect: details not written into the note may be lost, as with any
   compaction.
-- A session is compacted only after some surface has shown it once: a run
-  that never drew is taken for a headless one. Opening it at any moment
+- A session is compacted only after some surface has shown it once, or when
+  it runs under the Remote Control server: a run that never drew is taken for
+  a headless one. Opening it at any moment
   counts, and what was left while it was hidden catches up then: the timer
   for the time left, the watch on an open card. Opened after `idleMinutes`
   but before `cutoffMinutes`, it is compacted at once. A hidden session
